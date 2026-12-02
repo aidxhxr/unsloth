@@ -234,6 +234,62 @@ def _reuse_recompute_weight():
     return _RECOMPUTE_REUSE and _IN_CHECKPOINT_RECOMPUTE[0]
 
 
+# CPU: the CPU backend checkpoints with torch's non-reentrant checkpoint, where backward runs the original forward's
+# nodes with the tensors the recompute saved. True while torch's checkpoint forward or its recompute runs (both save
+# the same tensors). The original forward's saves are dropped at once, so a Linear there can save its decoded weight
+# for free: the recompute saves it again and dX uses that (one decode less per Linear per step).
+_IN_TORCH_CHECKPOINT = [False]
+_TORCH_CHECKPOINT_DEPTH = [0]
+
+
+def _keep_decoded_weight(x):
+    if _reuse_recompute_weight():
+        return True
+    return _RECOMPUTE_REUSE and _IN_TORCH_CHECKPOINT[0] and x.device.type == "cpu"
+
+
+def _mirror_torch_checkpoint():
+    """Follow torch.utils.checkpoint's non-reentrant forward and recompute hooks in `_IN_TORCH_CHECKPOINT`."""
+    try:
+        from torch.utils import checkpoint as torch_checkpoint
+        hooks = (torch_checkpoint._checkpoint_hook, torch_checkpoint._recomputation_hook)
+    except Exception:
+        return False
+    for cls in hooks:
+        if cls.__dict__.get("_unsloth_gguf_mirror", False):
+            continue
+
+        def __enter__(self, _enter = cls.__enter__):
+            with _RECOMPUTE_LOCK:
+                _TORCH_CHECKPOINT_DEPTH[0] += 1
+                _IN_TORCH_CHECKPOINT[0] = True
+            try:
+                return _enter(self)
+            except BaseException:
+                _leave_torch_checkpoint()
+                raise
+
+        def __exit__(
+            self,
+            *exc,
+            _exit = cls.__exit__,
+        ):
+            try:
+                return _exit(self, *exc)
+            finally:
+                _leave_torch_checkpoint()
+
+        cls.__enter__, cls.__exit__ = __enter__, __exit__
+        cls._unsloth_gguf_mirror = True
+    return True
+
+
+def _leave_torch_checkpoint():
+    with _RECOMPUTE_LOCK:
+        _TORCH_CHECKPOINT_DEPTH[0] -= 1
+        _IN_TORCH_CHECKPOINT[0] = _TORCH_CHECKPOINT_DEPTH[0] > 0
+
+
 def _mirror_checkpoint_recompute():
     """Wrap unsloth_zoo's gradient-checkpoint recompute marker so `_IN_CHECKPOINT_RECOMPUTE` follows it."""
     try:
@@ -359,6 +415,7 @@ class UnslothGGUFLinear(nn.Linear):
             module.compute_dtype = compute_dtype
         gguf_ops()  # resolved before any trace reaches forward
         _mirror_checkpoint_recompute()
+        _mirror_torch_checkpoint()
         return module
 
     def _set_input_permutation(self, permutation):
@@ -425,7 +482,7 @@ class UnslothGGUFLinear(nn.Linear):
                 self.ggml_type,
                 self.shape,
                 inverse,
-                _reuse_recompute_weight(),
+                _keep_decoded_weight(x),
             )
         if inverse is None:
             return gguf_ops().linear(x, self.weight_packed, self.ggml_type, self.shape, bias)
